@@ -1,0 +1,26 @@
+# Render Blueprint. In Render: New > Blueprint > pick the repo containing this folder.
+# Build from the repo root so the server can serve ../twf-war-callouts.user.js.
+services:
+  - type: web
+    name: twf-war-callouts
+    runtime: node
+    plan: starter            # free plan sleeps after 15 min idle; starter stays awake during wars
+    rootDir: .
+    buildCommand: "echo no build needed"
+    startCommand: "node server/server.js"
+    healthCheckPath: /health
+    envVars:
+      - key: TORN_API_KEY
+        sync: false
+      - key: FACTION_PASSCODE
+        sync: false
+      - key: ADMIN_PASSCODE
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: DATA_DIR
+        value: /var/data
+    disk:
+      name: twf-data
+      mountPath: /var/data
+      sizeGB: 1
