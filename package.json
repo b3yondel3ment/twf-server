@@ -1,6 +1,6 @@
 {
   "name": "twf-war-callouts-server",
-  "version": "1.2.4",
+  "version": "1.3.1",
   "description": "Shared backend for the TWF (Torn Wrestling Federation) Torn PDA war callout userscript. Zero npm dependencies.",
   "main": "server.js",
   "private": true,

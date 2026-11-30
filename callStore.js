@@ -14,11 +14,30 @@ const TWFCallCore = (function () {
    * watchers are online but no new watcher data for STALE_SEC (60 s). HYSTERESIS_SEC: hold time before going back.
    */
   const MANUAL_MODE = Object.freeze({ MAX_WATCHERS: 1, STALE_SEC: 60, HYSTERESIS_SEC: 3 });
+  /** v1.3.0: a target in Hospital can only be called when <= HOSPITAL_CAP_MIN minutes of hospital time are left. */
+  const HOSPITAL_CAP_MIN = 10;
+  const CALL_OUT_TOO_EARLY = 'Call out too early';
+  /**
+   * v1.3.0 "hit call cooldown time": NOT a cooldown on calling. It is the server-side debounce window that ignores a
+   * duplicate call-off of the same target by the same person (default 1.5 s). Editable only by these ranks.
+   */
+  const HIT_CALL_COOLDOWN_DEFAULT_SEC = 0; // Matt: no debounce by default; leaders may raise it (0-10 s)
+  /** v1.3.0 battle stat range check: block when target total > ratio x caller total (both known); unknown -> allow. */
+  const STAT_RATIO_DEFAULT = 2;
+  const OPPONENT_TOO_STRONG = 'Opponent too strong, please select new target';
+  const COOLDOWN_EDIT_ROLES = ['Matchmaker', 'Leader', 'Co-leader', 'Megastar', 'TWF Champion'];
+  /** Call Log events that never ping / badge / toast (target got hit = silent release; hit-landed suppressed). */
+  const SILENT_LOG_TYPES = ['hospitalized', 'done'];
+  /** v1.3.1: hit / attack-landed event types: NOT written to the Call Log at all (older stored ones are hidden). */
+  const HIT_EVENT_TYPES = ['hospitalized', 'done'];
   const DEFAULT_SETTINGS = {
     fallbackMinutes: 6,
     helpTimeoutMinutes: 3,        // Cry for Help lifetime (strict; never extended)
     helpRepeatBlockMinutes: 10,   // same requester + target via CHAT can't re-open an ended help for this long
     dedupeWindowSec: 45,
+    hospitalCapMinutes: HOSPITAL_CAP_MIN,
+    hitCallCooldownSec: HIT_CALL_COOLDOWN_DEFAULT_SEC,
+    statRatioMax: STAT_RATIO_DEFAULT,
     manualMaxWatchers: MANUAL_MODE.MAX_WATCHERS,     // live watchers <= this -> Manual Mode
     manualStaleSec: MANUAL_MODE.STALE_SEC,           // no watcher heartbeat / chat-ingest for this long -> Manual Mode
     manualHysteresisSec: MANUAL_MODE.HYSTERESIS_SEC, // conditions must stay good this long before switching back
@@ -109,15 +128,18 @@ const TWFCallCore = (function () {
     if (extra) Object.assign(call, extra);
     state.calls = state.calls.filter((c) => c !== call);
     state.log.unshift(call);
-    logCallEvent(state, reason === 'hospitalized' ? 'hospitalized' : (status === 'expired' ? 'expired' : (status === 'released' ? 'released' : (status === 'completed' ? 'done' : 'cleared'))), call, now);
+    const type = reason === 'hospitalized' ? 'hospitalized' : reason === 'stolen_auto_calloff' ? 'done' : (status === 'expired' ? 'expired' : (status === 'released' ? 'released' : (status === 'completed' ? 'done' : (reason === 'manual_clear' ? 'called_off' : 'cleared'))));
+    // v1.3.1: hits are never logged (target hospitalized / attack landed / done): the release is silent and leaves no entry
+    if (HIT_EVENT_TYPES.indexOf(type) < 0) logCallEvent(state, type, call, now);
     return call;
   }
 
   /* ---------- Call Log (v1.2.3): call EVENTS only, never chat text; full history for the whole war ---------- */
-  const CALL_LOG_TYPES = ['called', 'released', 'expired', 'hospitalized', 'done', 'cleared'];
+  const CALL_LOG_TYPES = ['called', 'called_off', 'released', 'expired', 'hospitalized', 'done', 'cleared', 'help'];
   const CALL_LOG_MAX = 20000; // safety cap only (a war never gets near this)
   /** Append { id, at, type, callerId, callerName, targetId, targetName } -- nothing else is stored. */
   function logCallEvent(state, type, call, now) {
+    if (HIT_EVENT_TYPES.indexOf(type) >= 0) return null; // v1.3.1: hits are never logged
     if (!Array.isArray(state.callLog)) state.callLog = [];
     state.callLogSeq = (Number(state.callLogSeq) || 0) + 1;
     const e = { id: state.callLogSeq, at: now, type, callerId: call.callerId ? String(call.callerId) : '', callerName: call.callerName || '', targetId: String(call.targetId || ''), targetName: call.targetName || String(call.targetId || '') };
@@ -128,7 +150,7 @@ const TWFCallCore = (function () {
   /** Newest first. opts = { before?: id, limit?: n (default 100, max 500) } -> { entries, total, hasMore, latestId } */
   function callLogPage(state, opts) {
     const o = opts || {};
-    const all = Array.isArray(state.callLog) ? state.callLog : [];
+    const all = (Array.isArray(state.callLog) ? state.callLog : []).filter((e) => HIT_EVENT_TYPES.indexOf(e.type) < 0);
     const limit = Math.max(1, Math.min(500, Number(o.limit) || 100));
     const before = Number(o.before) || 0;
     let end = all.length;
@@ -149,10 +171,12 @@ const TWFCallCore = (function () {
   function callLogText(e) {
     const caller = e.callerName || (e.callerId ? '#' + e.callerId : 'Someone'), target = e.targetName || e.targetId;
     if (e.type === 'called') return caller + ' called ' + target;
+    if (e.type === 'called_off') return caller + ' called off ' + target;
     if (e.type === 'released') return caller + ' released ' + target;
     if (e.type === 'expired') return target + ' call expired';
-    if (e.type === 'hospitalized') return target + ' hospitalized, call released';
+    if (e.type === 'hospitalized') return target + ' hospitalized'; // silent release: no "call released" text
     if (e.type === 'done') return caller + ' finished ' + target;
+    if (e.type === 'help') return 'CRY FOR HELP: ' + caller + ' needs help on ' + target;
     return target + ' call cleared';
   }
 
@@ -204,7 +228,12 @@ const TWFCallCore = (function () {
       }
       return { result: 'conflict', call: existing, conflict: conflictInfo(existing, now, c) };
     }
-    const r = rosterEntry(roster, cl.targetId);
+    const r0 = rosterEntry(roster, cl.targetId);
+    const r = cl.targetStatus && cl.targetStatus.state ? Object.assign({}, r0 || {}, { state: cl.targetStatus.state, until: Number(cl.targetStatus.until) || 0 }) : r0;
+    const early = hospitalTooLong(r, now, c);
+    if (early) return { result: 'call_out_too_early', call: null, conflict: null, message: CALL_OUT_TOO_EARLY, remainingSec: early.remainingSec, capMinutes: c.hospitalCapMinutes };
+    const sc = statRangeCheck(cl.callerStats, cl.targetStats, c.statRatioMax);
+    if (sc.result === 'too_strong') return { result: 'opponent_too_strong', call: null, conflict: null, message: OPPONENT_TOO_STRONG, ratio: sc.ratio, maxRatio: sc.maxRatio };
     const call = {
       id: nextId(state, now),
       targetId: String(cl.targetId), targetName: cl.targetName || (r && r.name) || String(cl.targetId),
@@ -221,6 +250,28 @@ const TWFCallCore = (function () {
     tally(state, { id: call.callerId, name: call.callerName }, 'calls');
     logCallEvent(state, 'called', call, now);
     return { result: 'created', call, conflict: null };
+  }
+
+  /** Hospital cap: { remainingSec } when the target has MORE than hospitalCapMinutes of hospital left, else null. */
+  /**
+   * Battle stat range check (pure). callerTotal / targetTotal are numbers (0 / missing = unknown).
+   * -> { result: 'ok' | 'too_strong' | 'unknown', ratio, maxRatio }. Unknown stats NEVER block.
+   */
+  function statRangeCheck(callerTotal, targetTotal, maxRatio) {
+    const me = Number(callerTotal) || 0, en = Number(targetTotal) || 0;
+    const mx = Number(maxRatio) > 0 ? Number(maxRatio) : STAT_RATIO_DEFAULT;
+    if (!(me > 0) || !(en > 0)) return { result: 'unknown', ratio: null, maxRatio: mx };
+    const ratio = en / me;
+    return { result: ratio > mx ? 'too_strong' : 'ok', ratio: Math.round(ratio * 100) / 100, maxRatio: mx };
+  }
+
+  function hospitalTooLong(r, now, settings) {
+    const c = cfg(settings);
+    if (!r || String(r.state) !== 'Hospital') return null;
+    const until = Number(r.until) || 0;
+    if (!until) return null; // unknown time left: don't block
+    const remainingSec = Math.round(until - now / 1000);
+    return remainingSec > c.hospitalCapMinutes * 60 ? { remainingSec } : null;
   }
 
   /**
@@ -241,7 +292,7 @@ const TWFCallCore = (function () {
     state.seen[fp] = now;
     const who = { id: ev.callerId ? String(ev.callerId) : '', name: ev.callerName || '' };
     if (p.type === 'call' && p.target) {
-      const r = claim(state, { targetId: p.target.id, targetName: p.target.name, callerId: who.id, callerName: who.name, ts: ev.ts, text: ev.text, score: p.score, source: 'chat', watcherId: ev.watcherId, messageId: ev.messageId }, roster, now, settings);
+      const r = claim(state, { targetId: p.target.id, targetName: p.target.name, callerId: who.id, callerName: who.name, ts: ev.ts, text: ev.text, score: p.score, source: 'chat', watcherId: ev.watcherId, messageId: ev.messageId, targetStatus: ev.targetStatus }, roster, now, settings);
       r.fingerprint = fp;
       return r;
     }
@@ -262,7 +313,8 @@ const TWFCallCore = (function () {
       const mine = activeCalls(state).filter((x) => ((who.id && x.callerId === who.id) || (!who.id && who.name && x.callerName === who.name))
         && evTs >= x.messageTs - 1000 && evTs - x.messageTs <= limit);
       const targets = p.target ? mine.filter((x) => String(x.targetId) === String(p.target.id)) : mine;
-      const closed = targets.map((x) => { tally(state, who, 'bailouts'); return closeCall(state, x, 'released', 'caller_bailout', now, { clearedBy: who.name, bailoutText: ev.text || '' }); });
+      if (!targets.length && p.target && isDuplicateCalloff(state, who, p.target.id, now, settings)) return { result: 'debounced', calls: [], fingerprint: fp };
+      const closed = targets.map((x) => { tally(state, who, 'bailouts'); noteCalloff(state, who, x, now); return closeCall(state, x, 'released', 'caller_bailout', now, { clearedBy: who.name, bailoutText: ev.text || '' }); });
       return { result: closed.length ? 'released' : 'ignored', calls: closed, fingerprint: fp };
     }
     return { result: 'ignored', fingerprint: fp, parsed: p.type };
@@ -288,6 +340,17 @@ const TWFCallCore = (function () {
         continue;
       }
       let done = false;
+      // v1.3.1: a STOLEN target (steal on record) that ends up in hospital and then comes back out is auto called off
+      // (covers a hospital stay the roster polls never saw, via the attack feed result, and on-pop calls). Silent.
+      if (call.steals && call.steals.length) {
+        const lastSteal = call.steals[call.steals.length - 1];
+        if (st === 'Hospital') call.stolenHospSeen = true;
+        else if (call.stolenHospSeen || (lastSteal.hosp && now >= (lastSteal.at || 0))) {
+          call.lastState = st; call.lastUntil = until;
+          closed.push(closeCall(state, call, 'released', 'stolen_auto_calloff', now, { stolenBy: lastSteal.thiefName || lastSteal.thiefId || '' }));
+          continue;
+        }
+      }
       if (call.initialState !== 'Hospital') {
         if (st === 'Hospital') done = true;
       } else {
@@ -353,8 +416,13 @@ const TWFCallCore = (function () {
    */
   function actOnCall(state, id, action, actor, now, options) {
     const call = state.calls.find((x) => x.id === id && x.status === 'active');
-    if (!call) return { ok: false, error: 'not_found' };
     const who = actor || {};
+    if (!call) {
+      // Debounce: a repeated call-off of the same call by the same person inside hitCallCooldownSec is ignored quietly.
+      const d = (state.calloffs || {})[calloffKey(who, null, id)];
+      if (action === 'clear' && d && now - d.at <= cfg(options && options.settings).hitCallCooldownSec * 1000) return { ok: true, result: 'debounced', debounced: true };
+      return { ok: false, error: 'not_found' };
+    }
     const testMode = !!(options && options.testMode);
     const officer = !!(options && options.officer);
     if ((action === 'done' || action === 'clear') && !testMode && !officer && !isCaller(call, who)) return { ok: false, error: 'not_caller', callerName: call.callerName };
@@ -363,9 +431,26 @@ const TWFCallCore = (function () {
       const byOther = !isCaller(call, who);
       tally(state, { id: call.callerId, name: call.callerName }, 'cleared');
       const reason = !byOther ? 'manual_clear' : (testMode ? 'test_delete' : 'officer_delete');
+      noteCalloff(state, who, call, now);
       return { ok: true, call: closeCall(state, call, 'cleared', reason, now, { clearedBy: who.name || '' }) };
     }
     return { ok: false, error: 'bad_action' };
+  }
+
+  function calloffKey(who, targetId, callId) { return String((who && (who.id || who.name)) || '?').toLowerCase() + '>' + String(callId || targetId || ''); }
+  function noteCalloff(state, who, call, now) {
+    const m = state.calloffs && typeof state.calloffs === 'object' ? state.calloffs : (state.calloffs = {});
+    m[calloffKey(who, null, call.id)] = { at: now };
+    m[calloffKey(who, call.targetId, null)] = { at: now, callId: call.id };
+    for (const k of Object.keys(m)) if (now - m[k].at > 60000) delete m[k];
+  }
+  /** Same person called off this target (any call) inside the window and no NEW call exists since -> duplicate. */
+  function isDuplicateCalloff(state, who, targetId, now, settings) {
+    const d = (state.calloffs || {})[calloffKey(who, targetId, null)];
+    const win = Number(cfg(settings).hitCallCooldownSec) || 0;
+    if (!(win > 0) || !d || now - d.at > win * 1000) return false; // 0 = no debounce (default)
+    const active = findActiveForTarget(state, targetId);
+    return !active || active.id === d.callId;
   }
 
   /* ---------------- Cry for Help ---------------- */
@@ -479,6 +564,8 @@ const TWFCallCore = (function () {
     state.helps.unshift(help);
     trimHelps(state);
     tally(state, who, 'helps');
+    // v1.3.0: every Cry for Help (chat trigger words or the button) is also a normal Call Log entry (notifying)
+    logCallEvent(state, 'help', { callerId: who.id, callerName: who.name, targetId, targetName }, now);
     return { ok: true, result: 'created', help, released };
   }
 
@@ -524,13 +611,25 @@ const TWFCallCore = (function () {
     const callId = call ? call.id : String(e.callId || '');
     const who = thiefId || thiefName.toLowerCase();
     const dup = state.steals.find((x) => x.callId === callId && (x.thiefId || String(x.thiefName).toLowerCase()) === who && (callId || String(x.targetId) === String(e.targetId)));
-    if (dup) return { result: 'duplicate', steal: dup, call };
+    if (dup) {
+      // the same steal seen again (e.g. Start fight from the script, then the server's attack feed): merge the result
+      if (e.result && !dup.result) {
+        const add = { result: String(e.result).slice(0, 24), hosp: /hospitali[sz]ed/i.test(String(e.result)) };
+        if (e.attackId) add.attackId = String(e.attackId).slice(0, 24);
+        Object.assign(dup, add);
+        if (call && call.steals) for (const x of call.steals) if (x.id === dup.id) Object.assign(x, add);
+      }
+      return { result: 'duplicate', steal: dup, call };
+    }
     state.seq += 1;
     const steal = {
       id: 's' + now.toString(36) + '-' + state.seq.toString(36), callId,
       targetId: String(call ? call.targetId : e.targetId), targetName: (call && call.targetName) || e.targetName || '',
       callerId, callerName, thiefId, thiefName, at: Math.min(Number(e.ts) || now, now)
     };
+    if (e.source) steal.source = String(e.source).slice(0, 16); // 'start_fight' (script) | 'attack_feed' (server, Torn API)
+    if (e.attackId) steal.attackId = String(e.attackId).slice(0, 24);
+    if (e.result) { steal.result = String(e.result).slice(0, 24); steal.hosp = /hospitali[sz]ed/i.test(steal.result); }
     if (call) { call.steals = (call.steals || []).concat([steal]); }
     state.steals.unshift(steal);
     if (state.steals.length > MAX_STEALS) state.steals.length = MAX_STEALS;
@@ -657,7 +756,7 @@ const TWFCallCore = (function () {
     };
   }
 
-  return { DEFAULT_SETTINGS, newState, ensureState, fingerprint, claim, processChatEvent, recordSteal, stolenSuffix, requestHelp, clearHelp, activeHelps, pruneHelps, helpMsgKey, statInfoFrom, applyRoster, expireCalls, actOnCall, isCaller, roleAllowed, DEFAULT_DELETE_ROLES, heartbeat, releaseWatcher, watcherList, watcherCount, noteWatcherData, callMode, MANUAL_MODE, manualReason, logCallEvent, callLogPage, resetCallLog, callLogText, CALL_LOG_TYPES, leaderSummary, outcomeLabel, tick, snapshot, activeCalls, findActiveForTarget, conflictInfo };
+  return { DEFAULT_SETTINGS, newState, ensureState, fingerprint, claim, processChatEvent, recordSteal, stolenSuffix, requestHelp, clearHelp, activeHelps, pruneHelps, helpMsgKey, statInfoFrom, applyRoster, expireCalls, actOnCall, isCaller, roleAllowed, DEFAULT_DELETE_ROLES, heartbeat, releaseWatcher, watcherList, watcherCount, noteWatcherData, callMode, MANUAL_MODE, manualReason, HOSPITAL_CAP_MIN, CALL_OUT_TOO_EARLY, hospitalTooLong, HIT_CALL_COOLDOWN_DEFAULT_SEC, COOLDOWN_EDIT_ROLES, STAT_RATIO_DEFAULT, OPPONENT_TOO_STRONG, statRangeCheck, SILENT_LOG_TYPES, HIT_EVENT_TYPES, isDuplicateCalloff, logCallEvent, callLogPage, resetCallLog, callLogText, CALL_LOG_TYPES, leaderSummary, outcomeLabel, tick, snapshot, activeCalls, findActiveForTarget, conflictInfo };
 })();
 // @@TWF_CALL_CORE_END
 

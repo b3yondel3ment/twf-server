@@ -90,6 +90,31 @@ class TornClient {
   }
 
   /** Our faction's live chain: /v2/faction/chain, fallback v1 faction?selections=chain. */
+  /** v1.3.0 hospital cap: one player's live status { state, until (unix s), description } straight from the Torn API. */
+  async userStatus(userId) {
+    const j = await this.get('/v2/user/' + encodeURIComponent(userId) + '/basic?striptags=true');
+    const st = (j && j.profile && j.profile.status) || (j && j.status) || (j && j.basic && j.basic.status) || null;
+    if (!st || !st.state) throw new Error('no status in Torn response');
+    return { state: String(st.state), until: Number(st.until) || 0, description: st.description || '' };
+  }
+
+  /**
+   * v1.3.1 steal detection: TWF's recent OUTGOING attacks (/v2/faction/attacks, needs a faction-API-access key).
+   * Returns [{ id, started (unix s), attackerId, attackerName, attackerFactionId, defenderId, defenderName, result }].
+   */
+  async factionAttacks(fromSec) {
+    const q = '/v2/faction/attacks?filters=outgoing&limit=100&sort=DESC' + (fromSec ? '&from=' + Math.floor(fromSec) : '');
+    const j = await this.get(q);
+    const list = Array.isArray(j && j.attacks) ? j.attacks : (j && j.attacks && typeof j.attacks === 'object' ? Object.values(j.attacks) : []);
+    return list.map((a) => ({
+      id: String(a.id || a.code || ''), started: Number(a.started || a.timestamp_started) || 0,
+      attackerId: String((a.attacker && a.attacker.id) || a.attacker_id || ''), attackerName: String((a.attacker && a.attacker.name) || a.attacker_name || ''),
+      attackerFactionId: String((a.attacker && a.attacker.faction && a.attacker.faction.id) || a.attacker_faction || ''),
+      defenderId: String((a.defender && a.defender.id) || a.defender_id || ''), defenderName: String((a.defender && a.defender.name) || a.defender_name || ''),
+      result: String(a.result || '')
+    })).filter((a) => a.id && a.attackerId && a.defenderId);
+  }
+
   async chain() {
     let err;
     for (const t of [() => this.get('/v2/faction/chain'), () => this.getV1('/faction/?selections=chain')]) {

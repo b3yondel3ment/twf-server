@@ -18,6 +18,10 @@
  *   GET  /api/watchers            -> { watchers: N, watcherNames: [{ name, id, chatLive }] }
  *   GET  /api/calllog?before=&limit=  -> full war Call Log, newest first (events only, no chat text)
  *   POST /api/calllog/clear       { actorId, actorName }  (Leader / Co-leader / Matchmaker or admin passcode)
+ *   PUT  /api/settings/hit-call-cooldown { actorId, actorName, seconds }  (Matchmaker / Leader / Co-leader / Megastar / TWF Champion)
+ *   PUT  /api/settings/stat-ratio        { actorId, actorName, ratio }    (same ranks; battle stat range check, default 2x)
+ *   War Mode is AUTOMATIC (v1.3.1): /api/state.warMode = { active, reason, enemyId, enemyName, start, end } from the live war.
+ *   POST /api/claim  -> 422 { error:'call_out_too_early', message:'Call out too early' } when > 10 min of hospital is left
  *   POST /api/calls/:id/action    { action: done|clear, actorId, actorName }
  *   PUT  /api/settings            (X-TWF-Admin: <ADMIN_PASSCODE> when ADMIN_PASSCODE is set)
  *   POST /api/test-mode/refresh   (admin) reload Test Mode last-war-opponent roster
@@ -32,7 +36,9 @@ const TWFTorn = require('./tornShared.js');
 const { TWFCallCore, CallStore } = require('./callStore.js');
 const { TornClient } = require('./tornClient.js');
 
-const VERSION = '1.2.4';
+const VERSION = '1.3.1';
+/** /api/claim sources kept as-is in the Call Log (anything else is 'claim'). */
+const CLAIM_SOURCES = ['input', 'profile_phone', 'chat_phone'];
 const CALL_LOG_CLEAR_ROLES = ['Leader', 'Co-leader', 'Matchmaker'];
 
 const SAMPLE_TEST_ROSTER = [
@@ -68,6 +74,9 @@ function defaultSettings() {
     milestoneMin: TWFTorn.DEFAULT_OUTSIDE_HIT.milestoneMin,
     insideHitText: TWFTorn.DEFAULT_INSIDE_HIT_TEXT,
     testMode: false,
+    hitCallCooldownSec: TWFCallCore.HIT_CALL_COOLDOWN_DEFAULT_SEC, // v1.3.0: call-off debounce window (NOT a calling cooldown)
+    statRatioMax: TWFCallCore.STAT_RATIO_DEFAULT, // v1.3.0: block a call when target stats > N x caller stats
+    attackFeedSteals: true, // v1.3.1: tie hit steals to members from the faction attacks feed (needs faction API access)
     autoManualMode: true, // v1.2.3: automatic Manual Mode (TWFCallCore.MANUAL_MODE: <= 1 watcher / no watcher data 60 s+) blocks chat calls
     sampleTestRoster: SAMPLE_TEST_ROSTER.map((p) => p.name)
   };
@@ -78,7 +87,7 @@ const SETTINGS_SCHEMA = {
   overlayText: 'text', yourCallText: 'text', stopBannerPrefix: 'text', alreadyCalledText: 'text', onPopText: 'text',
   fallbackMinutes: [1, 60], helpTimeoutMinutes: [1, 30], cancelWindowMinutes: [0, 60], fuzzyThreshold: [0.3, 0.99], ambiguityMargin: [0, 0.3], pollIntervalSec: [3, 120],
   outsideHitMode: { oneOf: TWFTorn.OUTSIDE_HIT_MODES }, milestoneLeadHits: [1, 100], milestoneMin: [1, 100000], insideHitText: 'text',
-  testMode: 'bool', autoManualMode: 'bool'
+  testMode: 'bool', autoManualMode: 'bool', hitCallCooldownSec: [0, 10], statRatioMax: [1, 50], attackFeedSteals: 'bool'
 };
 
 function sanitizeSettings(input, base) {
@@ -130,7 +139,7 @@ function createApp(options) {
     dataDir: process.env.DATA_DIR || path.join(__dirname, 'data'),
     userscriptPath: process.env.USERSCRIPT_PATH || path.join(__dirname, '..', 'twf-war-callouts.user.js'),
     testMode: process.env.TEST_MODE === '1' || process.env.TEST_MODE === 'true',
-    warPollSec: Number(process.env.WAR_POLL_SEC) || 60,
+    warPollSec: Number(process.env.WAR_POLL_SEC) || 30, // v1.3.1: War Mode flips within ~30 s (plus a precise start/end timer)
     rosterPollSec: Number(process.env.ROSTER_POLL_SEC) || 12,
     idleRosterPollSec: 60,
     tickMs: 2000,
@@ -162,8 +171,42 @@ function createApp(options) {
   const runtime = {
     startedAt: o.now(), keyOk: false, keyError: '', war: null, roster: [], rosterAt: 0, rosterSource: 'none',
     rosterFactionId: '', rosterFactionName: '', testRoster: null, lastError: '', loops: [],
-    memberRoles: {}, rolesAt: 0, chain: null, chainError: ''
+    memberRoles: {}, rolesAt: 0, chain: null, chainError: '',
+    attacksAt: 0, attacksError: '', attacksRetryAt: 0, seenAttacks: new Set()
   };
+
+  /**
+   * v1.3.1 stolen hits from the Torn API (root fix): read TWF's outgoing attack feed and register a steal whenever a
+   * TWF member other than the caller attacked a target that had an open call at that moment - even when the attacker
+   * does not run the userscript (the script's Start-fight report is only a fast path; both dedupe per call + attacker).
+   * Needs a key with faction API access; without it this quietly backs off (10 min) and reports attacksError.
+   */
+  async function refreshAttacks() {
+    if (!o.apiKey || !settings.attackFeedSteals || settings.testMode) return 0;
+    const now = o.now();
+    if (runtime.attacksRetryAt && now < runtime.attacksRetryAt) return 0;
+    let list;
+    try { list = await torn.factionAttacks(Math.floor((now - 20 * 60000) / 1000)); runtime.attacksAt = now; runtime.attacksError = ''; runtime.attacksRetryAt = 0; }
+    catch (e) { runtime.attacksError = e.message; runtime.attacksRetryAt = now + 10 * 60000; o.log('[torn] attack feed unavailable (steals only from Start fight):', e.message); return 0; }
+    const ownFid = String(torn.factionId || '');
+    const calls = store.state.calls.concat(store.state.log || []);
+    let n = 0;
+    for (const a of list.slice().reverse()) {
+      if (runtime.seenAttacks.has(a.id)) continue;
+      runtime.seenAttacks.add(a.id);
+      const member = (ownFid && a.attackerFactionId === ownFid) || runtime.memberRoles[a.attackerId] !== undefined;
+      if (!member) continue;
+      const t = a.started * 1000;
+      const call = calls.find((c) => String(c.targetId) === a.defenderId && (c.createdAt || 0) <= t + 2000 && (!c.closedAt || c.closedAt >= t - 2000));
+      if (!call) continue;
+      const r = TWFCallCore.recordSteal(store.state, { callId: call.id, targetId: a.defenderId, targetName: a.defenderName, thiefId: a.attackerId, thiefName: a.attackerName, ts: t, source: 'attack_feed', attackId: a.id, result: a.result }, now);
+      if (r.result === 'recorded' || r.result === 'duplicate') n += 1;
+      if (r.result === 'recorded') o.log('[steal] ' + a.attackerName + ' hit ' + call.targetName + ' (called by ' + call.callerName + ') - attack feed');
+    }
+    if (runtime.seenAttacks.size > 5000) runtime.seenAttacks = new Set(Array.from(runtime.seenAttacks).slice(-1000));
+    if (n) store.save();
+    return n;
+  }
 
   /** TWF's live chain via the server key (/v2/faction/chain, v1 fallback). Drives the outside-hit guard. */
   async function refreshChain() {
@@ -182,6 +225,9 @@ function createApp(options) {
       runtime.memberRoles = map; runtime.rolesAt = o.now();
     } catch (e) { o.log('[torn] own faction roles refresh failed:', e.message); }
     return runtime.memberRoles;
+  }
+  function cooldownEditorIds() {
+    return Object.keys(runtime.memberRoles).filter((id) => TWFCallCore.roleAllowed(runtime.memberRoles[id], TWFCallCore.COOLDOWN_EDIT_ROLES));
   }
   function authorizedDeleterIds() {
     return Object.keys(runtime.memberRoles).filter((id) => TWFCallCore.roleAllowed(runtime.memberRoles[id], settings.deleteRoles));
@@ -234,6 +280,7 @@ function createApp(options) {
     try {
       if (o.testEnemyFactionId && !settings.testMode) runtime.war = { type: 'override', enemyId: String(o.testEnemyFactionId), enemyName: '' };
       else runtime.war = await torn.activeWar();
+      scheduleWarEdges();
       // Call Log covers one whole war: a NEW war archives the old log and starts fresh (kept on disk with the state).
       const wk = runtime.war && runtime.war.enemyId ? String(runtime.war.warId || runtime.war.id || '') + ':' + String(runtime.war.enemyId) : '';
       if (wk && wk !== (store.state.callLogWar || '')) {
@@ -244,10 +291,27 @@ function createApp(options) {
     } catch (e) { runtime.lastError = e.message; }
   }
 
+  /** v1.3.1 automatic War Mode: active from the war START time until its END (Test Mode overrides with its test opponent). */
+  function warMode(now) {
+    const tr = runtime.testRoster || {};
+    return TWFTorn.warModeStatus(runtime.war, now == null ? o.now() : now, { testMode: !!settings.testMode, testName: tr.factionName || '', testId: tr.factionId || '' });
+  }
+  /** Precise timers to the known start / end timestamps, so War Mode flips on time (not on the next poll). */
+  function scheduleWarEdges() {
+    for (const t of runtime.warTimers || []) clearTimeout(t);
+    runtime.warTimers = [];
+    if (!o.autoStartLoops || !runtime.war) return;
+    const now = o.now();
+    const wm = warMode(now);
+    for (const at of [wm.callsOpenAt, Number(runtime.war.start) * 1000, Number(runtime.war.end) * 1000]) {
+      if (at > now && at - now < 7 * 86400000) runtime.warTimers.push(setTimeout(async () => { try { await refreshWar(); await refreshRoster(); } catch (e) { /* next poll */ } }, at - now + 500));
+    }
+  }
+
   async function refreshRoster() {
     if (!o.apiKey) return;
     try {
-      if (runtime.war && runtime.war.enemyId && !settings.testMode) {
+      if (runtime.war && runtime.war.enemyId && !settings.testMode && warMode().callsOpen) {
         const list = await torn.factionMembers(runtime.war.enemyId);
         setRoster(list, 'war', runtime.war.enemyId, runtime.war.enemyName);
       } else if (settings.testMode) {
@@ -268,6 +332,7 @@ function createApp(options) {
     const rosterLoop = async () => {
       await refreshRoster();
       await refreshChain();
+      if (warMode().callsOpen && runtime.war) { try { await refreshAttacks(); } catch (e) { /* next loop */ } }
       const active = (runtime.war && runtime.war.enemyId) || settings.testMode;
       runtime.loops.push(setTimeout(rosterLoop, (active ? o.rosterPollSec : o.idleRosterPollSec) * 1000));
       if (runtime.loops.length > 20) runtime.loops.splice(0, runtime.loops.length - 5);
@@ -302,6 +367,18 @@ function createApp(options) {
     } catch (e) { /* optional */ }
   }
 
+  /** Live Torn status for the hospital cap (15 s cache); falls back to the polled roster when the API can't answer. */
+  const statusCache = new Map();
+  async function liveTargetStatus(targetId) {
+    const hit = statusCache.get(targetId);
+    if (hit && o.now() - hit.at < 15000) return hit.st;
+    let st = null;
+    if (o.apiKey && !settings.testMode) { try { st = await torn.userStatus(targetId); } catch (e) { st = null; } }
+    if (!st) { const r = currentRoster().find((x) => String(x.id) === String(targetId)); st = r ? { state: r.state, until: Number(r.until) || 0, source: 'roster' } : null; }
+    if (st) statusCache.set(targetId, { at: o.now(), st });
+    if (statusCache.size > 500) statusCache.clear();
+    return st;
+  }
   function modeFields(now) { const cm = TWFCallCore.callMode(store.state, now, settings); return { mode: cm.mode, modeReason: cm.reason, lastWatcherDataAt: cm.lastWatcherDataAt, callMode: cm }; }
   function watcherNames(now) { return TWFCallCore.watcherList(store.state, now, settings).map((w) => ({ name: w.name, id: w.id, chatLive: w.chatLive })); }
 
@@ -319,7 +396,8 @@ function createApp(options) {
       settings, war: runtime.war, rosterMeta,
       testMode: !!settings.testMode, testRoster: settings.testMode ? (runtime.testRoster || { source: 'sample', factionName: 'Sample test roster', memberCount: roster.length }) : null,
       roster: roster.map((p) => ({ id: p.id, name: p.name, state: p.state, until: p.until, level: p.level || 0, description: p.description || '' })),
-      deleteRoles: settings.deleteRoles || TWFCallCore.DEFAULT_DELETE_ROLES, authorizedDeleterIds: authorizedDeleterIds(),
+      deleteRoles: settings.deleteRoles || TWFCallCore.DEFAULT_DELETE_ROLES, authorizedDeleterIds: authorizedDeleterIds(), cooldownEditorIds: cooldownEditorIds(), stealFeed: { on: !!settings.attackFeedSteals, at: runtime.attacksAt, error: runtime.attacksError },
+      warMode: warMode(now),
       chain: runtime.chain, outsideHitGuard: TWFTorn.checkChainMilestoneGuard(runtime.chain, settings, now),
       keyOk: runtime.keyOk, keyError: runtime.keyError
     });
@@ -450,7 +528,10 @@ function createApp(options) {
         const ev = { text: String(raw.text).slice(0, 500), callerId: raw.callerId ? String(raw.callerId).slice(0, 12) : '', callerName: String(raw.callerName || '').slice(0, 40), ts: Math.min(Number(raw.ts) || now, now + 5000), messageId: raw.messageId ? String(raw.messageId).slice(0, 80) : '', watcherId: String(raw.watcherId || '').slice(0, 64), clientMatch: raw.clientMatch };
         const { parsed, roster } = parseWithServerRoster(ev);
         ev.parsed = parsed;
+        if (parsed.type === 'call' && parsed.target) ev.targetStatus = await liveTargetStatus(String(parsed.target.id));
         if (parsed.type === 'call') {
+          const wmc = warMode(now);
+          if (!wmc.callsOpen) { results.push({ result: 'calls_not_open', type: parsed.type, message: TWFTorn.callsOpenMessage(wmc.callsOpenAt), callsOpenAt: wmc.callsOpenAt, target: parsed.target ? { id: parsed.target.id, name: parsed.target.name } : null }); continue; }
           // Manual Mode: chat calls are rejected server-side too (use the Call buttons / /api/claim).
           const cm = TWFCallCore.callMode(store.state, now, settings);
           if (cm.mode === 'manual') { results.push({ result: 'blocked_manual', type: parsed.type, mode: 'manual', modeReason: cm.reason, target: parsed.target ? { id: parsed.target.id, name: parsed.target.name } : null }); continue; }
@@ -466,10 +547,20 @@ function createApp(options) {
     if (p === '/api/claim' && method === 'POST') {
       const b = await readBody(req);
       if (!b.targetId || !(b.callerId || b.callerName)) return send(res, 400, { ok: false, error: 'targetId and callerId/callerName required' });
+      // v1.3.1: call-outs open 15 min before the war start and close when the war ends (Test Mode: always open)
+      const wmc = warMode(o.now());
+      if (!wmc.callsOpen) return send(res, 422, { ok: false, error: 'calls_not_open', message: wmc.reason === 'ended' ? 'War is over: call-outs are closed' : TWFTorn.callsOpenMessage(wmc.callsOpenAt), callsOpenAt: wmc.callsOpenAt, warMode: wmc });
       const roster = currentRoster();
-      const r = TWFCallCore.claim(store.state, { targetId: String(b.targetId), targetName: b.targetName, callerId: b.callerId, callerName: b.callerName, ts: now, text: b.text || '', score: 1, source: 'claim' }, roster, now, settings);
+      const targetStatus = await liveTargetStatus(String(b.targetId)); // hospital cap, validated with the Torn API
+      // Battle stats: the official Torn API has no other-player stats, so the client sends what it knows
+      // (own total from its key / Settings; target from TornStats spy / FF Scouter / page estimate). Unknown -> allowed.
+      const callerStats = Number(b.callerStats) > 0 ? Number(b.callerStats) : 0;
+      const targetStats = Number(b.targetStats) > 0 ? Number(b.targetStats) : 0;
+      const r = TWFCallCore.claim(store.state, { targetId: String(b.targetId), targetName: b.targetName, callerId: b.callerId, callerName: b.callerName, ts: o.now(), text: b.text || '', score: 1, source: CLAIM_SOURCES.indexOf(b.source) >= 0 ? b.source : 'claim', targetStatus, callerStats, targetStats }, roster, o.now(), settings);
       store.save();
       if (r.result === 'conflict') return send(res, 409, { ok: false, error: 'already_called', conflict: r.conflict });
+      if (r.result === 'call_out_too_early') return send(res, 422, { ok: false, error: 'call_out_too_early', message: r.message, remainingSec: r.remainingSec, capMinutes: r.capMinutes });
+      if (r.result === 'opponent_too_strong') return send(res, 422, { ok: false, error: 'opponent_too_strong', message: r.message, ratio: r.ratio, maxRatio: r.maxRatio });
       return send(res, 200, { ok: true, result: r.result, call: r.call });
     }
 
@@ -521,7 +612,7 @@ function createApp(options) {
       // War Mode: same caller, OR a TWF officer rank (verified from Torn's own faction member list), OR the admin passcode.
       const actorId = b.actorId ? String(b.actorId) : '';
       const officer = (o.adminPasscode && safeEqual(req.headers['x-twf-admin'], o.adminPasscode)) || (!!actorId && TWFCallCore.roleAllowed(runtime.memberRoles[actorId], settings.deleteRoles));
-      const r = TWFCallCore.actOnCall(store.state, decodeURIComponent(m[1]), action, { id: b.actorId, name: b.actorName }, now, { testMode: !!settings.testMode, officer });
+      const r = TWFCallCore.actOnCall(store.state, decodeURIComponent(m[1]), action, { id: b.actorId, name: b.actorName }, now, { testMode: !!settings.testMode, officer, settings });
       if (r.ok) store.save();
       return send(res, r.ok ? 200 : (r.error === 'not_found' ? 404 : (r.error === 'not_caller' ? 403 : 400)), r);
     }
@@ -540,9 +631,39 @@ function createApp(options) {
       return send(res, 200, { ok: true, archived: r.archived });
     }
 
+    if (p === '/api/settings/stat-ratio' && method === 'PUT') {
+      const b = await readBody(req);
+      const actorId = b.actorId ? String(b.actorId) : '';
+      const ok = (o.adminPasscode && safeEqual(req.headers['x-twf-admin'], o.adminPasscode)) || (!!actorId && TWFCallCore.roleAllowed(runtime.memberRoles[actorId], TWFCallCore.COOLDOWN_EDIT_ROLES));
+      if (!ok) return send(res, 403, { ok: false, error: 'not_allowed', roles: TWFCallCore.COOLDOWN_EDIT_ROLES });
+      const v = Number(b.ratio);
+      if (!Number.isFinite(v) || v < 1 || v > 50) return send(res, 400, { ok: false, error: 'ratio must be between 1 and 50' });
+      settings.statRatioMax = Math.round(v * 100) / 100; settings.settingsVersion = (settings.settingsVersion || 1) + 1;
+      saveSettings();
+      o.log('[settings] stat ratio -> ' + settings.statRatioMax + 'x by ' + (b.actorName || actorId || 'admin'));
+      return send(res, 200, { ok: true, statRatioMax: settings.statRatioMax, settingsVersion: settings.settingsVersion });
+    }
+
+    if (p === '/api/settings/hit-call-cooldown' && method === 'PUT') {
+      // Only Matchmaker / Leader / Co-leader / Megastar / TWF Champion (position read from Torn, case-insensitive) or the
+      // admin passcode. Saved server-side and pushed to every script through /api/state settings on the next poll.
+      const b = await readBody(req);
+      const actorId = b.actorId ? String(b.actorId) : '';
+      const ok = (o.adminPasscode && safeEqual(req.headers['x-twf-admin'], o.adminPasscode)) || (!!actorId && TWFCallCore.roleAllowed(runtime.memberRoles[actorId], TWFCallCore.COOLDOWN_EDIT_ROLES));
+      if (!ok) return send(res, 403, { ok: false, error: 'not_allowed', roles: TWFCallCore.COOLDOWN_EDIT_ROLES });
+      const v = Number(b.seconds);
+      if (!Number.isFinite(v) || v < 0 || v > 10) return send(res, 400, { ok: false, error: 'seconds must be between 0 and 10' });
+      settings.hitCallCooldownSec = Math.round(v * 10) / 10; settings.settingsVersion = (settings.settingsVersion || 1) + 1;
+      saveSettings();
+      o.log('[settings] hit call cooldown -> ' + settings.hitCallCooldownSec + 's by ' + (b.actorName || actorId || 'admin'));
+      return send(res, 200, { ok: true, hitCallCooldownSec: settings.hitCallCooldownSec, settingsVersion: settings.settingsVersion });
+    }
+
     if (p === '/api/settings' && method === 'PUT') {
       if (!adminOk(req)) return send(res, 403, { ok: false, error: 'bad_admin_passcode' });
       const b = await readBody(req);
+      delete b.hitCallCooldownSec; // rank-gated: only via PUT /api/settings/hit-call-cooldown
+      delete b.statRatioMax; // rank-gated: only via PUT /api/settings/stat-ratio
       const wasTest = settings.testMode;
       const r = sanitizeSettings(b, settings);
       if (r.errors.length) return send(res, 400, { ok: false, errors: r.errors });
@@ -576,11 +697,12 @@ function createApp(options) {
     async close() {
       for (const t of runtime.loops) clearTimeout(t);
       for (const t of runtime.intervals || []) clearInterval(t);
+      for (const t of runtime.warTimers || []) clearTimeout(t);
       store.flush();
       await new Promise((r) => server.close(() => r()));
     },
     // exposed for tests
-    refreshWar, refreshRoster, refreshRoles, refreshChain, loadTestRoster, setRoster, tick, verifyKey, stateView, injectUserscript
+    refreshWar, refreshRoster, refreshRoles, refreshChain, refreshAttacks, loadTestRoster, setRoster, tick, verifyKey, stateView, injectUserscript
   };
 }
 

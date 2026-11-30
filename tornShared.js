@@ -116,7 +116,7 @@ const TWFTorn = (function () {
   const CHAIN_MILESTONES = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000];
   const OUTSIDE_HIT_MODES = ['milestone', 'always', 'off'];
   const DEFAULT_INSIDE_HIT_TEXT = 'Inside Hit Needed';
-  const DEFAULT_OUTSIDE_HIT = { outsideHitMode: 'milestone', milestoneLeadHits: 5, milestoneMin: 10, insideHitText: DEFAULT_INSIDE_HIT_TEXT };
+  const DEFAULT_OUTSIDE_HIT = { outsideHitMode: 'milestone', milestoneLeadHits: 2, milestoneMin: 10, insideHitText: DEFAULT_INSIDE_HIT_TEXT }; // v1.3.1: within 2 hits
 
   /** /v2/faction/chain ({chain:{current,max,timeout,cooldown,...}}) or v1 selections=chain -> {current,max,timeout,cooldown,updatedAt} | null */
   function normalizeChain(resp, nowMs) {
@@ -163,7 +163,36 @@ const TWFTorn = (function () {
     return { active: false, reason: 'out_of_range', current, nextMilestone: m, remaining };
   }
 
-  return { normalizeMember, normalizeRoster, pickActiveWar, pickLastOpponent, parseHospitalizedBy, apiError, stripTags,
+  /**
+   * v1.3.1 automatic War Mode. war = pickActiveWar() result (start / end in unix seconds) or an override.
+   * Active exactly from START (inclusive) until END; before the start (matchmaking / countdown) it is OFF.
+   * Test Mode overrides: always active against the test opponent.
+   * Hit call-outs open CALLS_OPEN_LEAD_MIN (15) minutes BEFORE the start and stay open until the end
+   * (callsOpen / callsOpenAt); the purple Inside-hit-needed overlays follow `active` (actual start -> end) only.
+   * With no war known, calls are not restricted (callsOpen true, callsOpenAt 0).
+   * -> { active, reason: 'test'|'active'|'pre_war'|'ended'|'no_war', callsOpen, callsOpenAt (ms), enemyId, enemyName, start, end }
+   */
+  const CALLS_OPEN_LEAD_MIN = 15;
+  function warModeStatus(war, nowMs, opts) {
+    const o = opts || {};
+    const now = Number(nowMs) || Date.now();
+    if (o.testMode) return { active: true, reason: 'test', callsOpen: true, callsOpenAt: 0, enemyId: String(o.testId || ''), enemyName: o.testName || 'Test opponent', start: 0, end: 0 };
+    if (!war || !war.enemyId) return { active: false, reason: 'no_war', callsOpen: true, callsOpenAt: 0, enemyId: '', enemyName: '', start: 0, end: 0 };
+    const start = num(war.start), end = num(war.end);
+    const callsOpenAt = start > 0 ? start * 1000 - CALLS_OPEN_LEAD_MIN * 60000 : 0;
+    const base = { enemyId: String(war.enemyId), enemyName: war.enemyName || '', start, end, callsOpenAt };
+    if (end > 0 && end * 1000 <= now) return Object.assign({ active: false, reason: 'ended', callsOpen: false }, base);
+    if (start > 0 && start * 1000 > now) return Object.assign({ active: false, reason: 'pre_war', callsOpen: now >= callsOpenAt }, base);
+    return Object.assign({ active: true, reason: 'active', callsOpen: true }, base); // started (or an override with no start)
+  }
+  /** "Call-outs open at 14:45 TCT" (Torn City Time = UTC). */
+  function callsOpenMessage(ms) {
+    const d = new Date(Number(ms) || 0);
+    const p = (n) => String(n).padStart(2, '0');
+    return 'Call-outs open at ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ' TCT';
+  }
+
+  return { warModeStatus, CALLS_OPEN_LEAD_MIN, callsOpenMessage, normalizeMember, normalizeRoster, pickActiveWar, pickLastOpponent, parseHospitalizedBy, apiError, stripTags,
     CHAIN_MILESTONES, OUTSIDE_HIT_MODES, DEFAULT_OUTSIDE_HIT, DEFAULT_INSIDE_HIT_TEXT, normalizeChain, outsideHitSettings, checkChainMilestoneGuard };
 })();
 // @@TWF_TORN_CORE_END
